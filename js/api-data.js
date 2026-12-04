@@ -18,6 +18,7 @@ const indentsData = [];
 const purchaseOrdersData = [];
 const cuisinesData = [];
 let committedState = null;
+let deferredWorkspaceState = null;
 let databaseWritePending = false;
 let successNotifications = [];
 const collectionMap = { outlets: outletsData, users: usersData, vendors: vendorsData, items: masterItemsData, requests: requestsData, indents: indentsData, purchase_orders: purchaseOrdersData, cuisines: cuisinesData };
@@ -47,6 +48,7 @@ function applyServerState(state) {
         target.push(...copyData(state[entity] || []));
     }
     committedState = copyData(state);
+    deferredWorkspaceState = null;
     window.CurrentStockPrices?.syncAvailability();
     window.liveCatalogReference = null;
     if(typeof currentUser!=='undefined' && currentUser){
@@ -110,16 +112,30 @@ async function saveData() {
         document.body.classList.remove('database-saving');
     }
 }
+const refreshIntervalMs = 10000;
+const idleTimeoutMs = 5 * 60 * 1000;
+let lastActivityAt = Date.now();
+let nextRefreshAt = 0;
 let refreshPending = false;
 async function refreshDatabase() {
-    if (!currentUser || !committedState || databaseWritePending || document.hidden || refreshPending) return;
+    const now = Date.now();
+    if (!currentUser || !committedState || databaseWritePending || document.hidden || refreshPending ||
+        now - lastActivityAt >= idleTimeoutMs || now < nextRefreshAt) return;
     refreshPending = true;
+    nextRefreshAt = now + refreshIntervalMs;
+    const session = tabSession;
     try {
         const revision = await apiRequest('revision');
-        if(revision.revision === committedState.revision) return;
-        const state = await apiRequest('state');
-        if(databaseWritePending || state.revision<=committedState.revision) return;
+        if (session !== tabSession || !currentUser || !committedState || databaseWritePending || document.hidden ||
+            Date.now() - lastActivityAt >= idleTimeoutMs ||
+            revision.revision <= committedState.revision) return;
+        const cachedState = deferredWorkspaceState?.revision === revision.revision ? deferredWorkspaceState : null;
+        const state = cachedState || await apiRequest('state');
+        if (session !== tabSession || !currentUser || !committedState || databaseWritePending ||
+            state.revision <= committedState.revision) return;
         if(pendingChanges().length) {
+            if (cachedState) return;
+            deferredWorkspaceState = state;
             window.liveCatalogReference = copyData(state.items);
             window.dispatchEvent(new CustomEvent('catalog-refreshed'));
             return;
@@ -129,8 +145,24 @@ async function refreshDatabase() {
         if(refreshed) { const changed=refreshed.role!==currentUser.role;currentUser=refreshed;if(changed)window.applyLoggedInUser(currentUser); }
         window.onLiveSyncReceived?.();
         window.dispatchEvent(new CustomEvent('catalog-refreshed'));
-    } catch(error) { if(error.status===401)window.location.reload(); }
+    } catch (error) {
+        if (session === tabSession && error.status === 401) window.location.reload();
+        nextRefreshAt = Math.max(nextRefreshAt, Date.now() + 30000);
+    }
     finally { refreshPending=false; }
+}
+
+function recordPageActivity() {
+    const now = Date.now();
+    const wasIdle = now - lastActivityAt >= idleTimeoutMs;
+    lastActivityAt = now;
+    if (wasIdle) refreshDatabase();
+}
+
+function refreshOnReturn() {
+    if (document.hidden) return;
+    recordPageActivity();
+    refreshDatabase();
 }
 
 async function runDatabaseAction(path, input) {
@@ -164,10 +196,12 @@ window.saveUser = async function() {
 document.addEventListener('keydown', event => {
     if (databaseWritePending) { event.preventDefault(); event.stopImmediatePropagation(); }
 }, true);
-setInterval(refreshDatabase, 3000);
-window.addEventListener('focus',refreshDatabase);
-document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshDatabase();});
-document.addEventListener('focusin',e=>{if(e.target.matches('select,[role=combobox]'))refreshDatabase();});
+setInterval(refreshDatabase, refreshIntervalMs);
+for (const eventName of ['pointerdown', 'keydown', 'input', 'wheel', 'touchmove']) {
+    document.addEventListener(eventName, recordPageActivity, { capture: true, passive: true });
+}
+window.addEventListener('focus', refreshOnReturn);
+document.addEventListener('visibilitychange', refreshOnReturn);
 window.addEventListener('unhandledrejection', event => {
     event.preventDefault();
     window.showUiModal?.({ title: 'Change was not saved', message: event.reason?.message || 'Please refresh and try again.', type: 'warning' });
