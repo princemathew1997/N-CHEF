@@ -6,7 +6,7 @@ import {createContext, runInContext} from 'node:vm';
 const source = readFileSync(new URL('../js/api-data.js', import.meta.url), 'utf8');
 const tables = ['outlets', 'users', 'vendors', 'items', 'requests', 'indents', 'purchase_orders', 'cuisines'];
 
-function browserFixture() {
+function browserFixture({beforeFetch} = {}) {
     let now = 0;
     let poll, pollInterval;
     let serverState = Object.fromEntries(tables.map(table => [table, []]));
@@ -19,13 +19,14 @@ function browserFixture() {
         addEventListener: (name, handler) => listeners.set(name, handler)
     };
     const context = createContext({
-        currentUser: serverState.users[0], document, initialState: serverState,
+        currentUser: serverState.users[0], currentView: 'viewMasterOrders', document, initialState: serverState,
         Date: {now: () => now},
         CustomEvent: class { constructor(type) { this.type = type; } },
         window: {addEventListener() {}, dispatchEvent: event => events.push(event.type)},
         setInterval(handler, interval) { poll = handler; pollInterval = interval; },
         async fetch(url) {
             requests.push(url);
+            await beforeFetch?.(url);
             return {ok: true, json: async () => url.endsWith('/revision') ? {revision: serverState.revision} : serverState};
         }
     });
@@ -84,4 +85,34 @@ test('unsaved edits reuse the same downloaded revision and are preserved until r
     await browser.poll();
     assert.equal(browser.evaluate('masterItemsData[0].name'), 'Updated catalog');
     assert.deepEqual(browser.requests, ['/api/revision', '/api/state', '/api/revision', '/api/revision']);
+});
+
+test('reports skip timer and focus checks, then work screens catch up', async () => {
+    const browser = browserFixture();
+    for (const [index,view] of ['inventory:prices','inventory:history','operations:cuisine-issues'].entries()) {
+        browser.setTime((index+1)*10000);
+        browser.evaluate(`currentView = '${view}'`);
+        await browser.poll();
+        await browser.activity('visibilitychange');
+    }
+    assert.deepEqual(browser.requests, []);
+    browser.setRemoteItem('Changed while viewing report');
+    browser.evaluate("currentView = 'inventory:overview'; resumeSyncAfterReport('operations:cuisine-issues')");
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(browser.requests, ['/api/revision','/api/state']);
+    assert.equal(browser.evaluate('masterItemsData[0].name'), 'Changed while viewing report');
+});
+
+test('opening a report during a revision check skips the workspace fetch', async () => {
+    let finishRevision;
+    const pendingRevision = new Promise(resolve => finishRevision = resolve);
+    const browser = browserFixture({beforeFetch: url => url.endsWith('/revision') && pendingRevision});
+    browser.setRemoteItem('New stock');
+    browser.setTime(10000);
+    const polling = browser.poll();
+    browser.evaluate("currentView = 'inventory:prices'");
+    finishRevision();
+    await polling;
+    assert.deepEqual(browser.requests, ['/api/revision']);
+    assert.equal(browser.evaluate('masterItemsData[0].name'), 'Original');
 });

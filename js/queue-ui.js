@@ -9,7 +9,7 @@
     const money=value=>value==null?'—':(value/100).toLocaleString('en-IN',{style:'currency',currency:'INR'});
     const rows=new Map();
     let owner=null,deliveryFilters,historyFilters,cuisineIssueFilters,deliveryRender=0,historyRender=0;
-    let refreshDeliveries,refreshHistory;
+    let refreshDeliveries;
     function resetOwner(){
         if(owner===currentUser.id)return;
         owner=currentUser.id;rows.clear();
@@ -143,20 +143,63 @@
         load();
     }
     async function renderHistory(content){
-        resetOwner();const filters=historyFilters,renderId=++historyRender;let cursor=null,previous=[],generation=0;
-        content.innerHTML=`<details class="queue-filter-panel"><summary>Filters</summary><form class="queue-filters">${outletControl()}<label>Item<div data-history-item></div></label><label>Vendor<select name="vendor"><option value="">All vendors</option>${options(vendorsData,r=>r.name,r=>r.name)}</select></label><label>Movement<select name="type"><option value="">All movements</option>${options(['receipt','distribute','adjust','opening','assign','return','price'],r=>r,r=>r)}</select></label><label>Person<select name="person"><option value="">All people</option>${options(usersData)}</select></label><label>From (IST)<input type="date" name="from"></label><label>To (IST)<input type="date" name="to"></label><button type="submit" class="btn btn-outline">Apply filters</button><button type="button" class="btn btn-outline" data-history-today>Today</button></form></details><div data-history-rows aria-live="polite"></div><div class="queue-pager"></div>`;
+        resetOwner();const filters=historyFilters,renderId=++historyRender;
+        let generation=0, item=filters.item, shownPage=null, previous=[];
+        content.innerHTML=`<details class="queue-filter-panel"><summary>Filters</summary><form class="queue-filters">${outletControl()}<label>Item<div data-history-item></div></label><label>Vendor<select name="vendor"><option value="">All vendors</option>${options(vendorsData,r=>r.name,r=>r.name)}</select></label><label>Movement<select name="type"><option value="">All movements</option>${options(['receipt','distribute','adjust','opening','assign','return','price'],r=>r,r=>r)}</select></label><label>Person<select name="person"><option value="">All people</option>${options(usersData)}</select></label><label>From (IST)<input type="date" name="from"></label><label>To (IST)<input type="date" name="to"></label><button type="submit" class="btn btn-outline">Apply filters</button><button type="button" class="btn btn-outline" data-history-today>Today</button></form></details>${reportRefreshControls}<div data-history-rows aria-live="polite"></div><div class="queue-pager"></div>`;
         const form=content.querySelector('form'),target=content.querySelector('[data-history-rows]');
         const controls=content.querySelector('.queue-pager');
-        content.querySelector('summary').textContent='Filters · '+(filters.from===today() && filters.to===today()?'Today (IST)':'Selected range');
+        const refresh = bindReportRefresh(content, applyFilters);
         for(const [name,value] of Object.entries(filters))if(form.elements[name])form.elements[name].value=value;
-        createItemPicker(form.querySelector('[data-history-item]'),masterItemsData,{optional:true,selected:filters.item,onChange:value=>filters.item=value});
-        async function load(){const token=++generation;target.textContent='Loading stock movements…';disablePager(controls);try{
-            const result=await apiRequest('stock/history?'+query(filters,cursor));if(token!==generation || renderId!==historyRender || !content.isConnected)return;
-            target.innerHTML=stockMovementTable(result.rows);
-            pager(controls,previous.length,result.nextCursor,()=>{cursor=previous.pop();load();},()=>{previous.push(cursor);cursor=result.nextCursor;load();});
-        }catch(error){if(token===generation)target.textContent=error.message;}}
-        form.onsubmit=event=>{event.preventDefault();filterValues(form,filters);filters.allDates='1';delete filters.delivery;cursor=null;previous=[];content.querySelector('.queue-filter-panel').open=false;load();};
-        form.querySelector('[data-history-today]').onclick=()=>{historyFilters={outlet:'',item:'',vendor:'',type:'',person:'',from:today(),to:today()};renderHistory(content);};refreshHistory=load;await load();
+        createItemPicker(form.querySelector('[data-history-item]'),masterItemsData,{optional:true,selected:item,onChange:value=>item=value});
+        function applyFilters() {
+            filterValues(form,filters);
+            filters.item = item;
+            filters.allDates = '1';
+            content.querySelector('.queue-filter-panel').open = false;
+            load({...filters});
+        }
+        function drawPager() {
+            const page = shownPage;
+            if (!page) return;
+            pager(controls,previous.length,page.nextCursor,
+                () => showPage(previous.at(-1),previous.slice(0,-1)),
+                () => load(page.filters,page.nextCursor,[...previous,page]));
+        }
+        function showPage(page, earlier) {
+            shownPage = page;
+            previous = earlier;
+            target.innerHTML = stockMovementTable(page.rows);
+            const {from,to} = page.filters;
+            content.querySelector('summary').textContent='Filters · '+(from===today() && to===today()?'Today (IST)':'Selected range');
+            refresh.setLoadedAt(page.loadedAt);
+            drawPager();
+        }
+        async function load(selected, cursor=null, earlier=[]) {
+            const token = ++generation;
+            const isCurrent = () => token===generation && renderId===historyRender &&
+                target.isConnected && currentView==='inventory:history';
+            if (!shownPage) target.textContent = 'Loading stock movements…';
+            target.setAttribute('aria-busy','true');
+            refresh.setBusy(true);
+            disablePager(controls);
+            try {
+                const result = await apiRequest('stock/history?'+query(selected,cursor));
+                if (isCurrent()) showPage({...result, filters:selected, loadedAt:new Date().toISOString()},earlier);
+            } catch (error) {
+                if (!isCurrent()) return;
+                if (!shownPage) target.textContent = '';
+                refresh.showError(error.message);
+                drawPager();
+            } finally {
+                if (isCurrent()) {
+                    target.setAttribute('aria-busy','false');
+                    refresh.setBusy(false);
+                }
+            }
+        }
+        form.onsubmit=event=>{event.preventDefault();applyFilters();};
+        form.querySelector('[data-history-today]').onclick=()=>{historyFilters={outlet:'',item:'',vendor:'',type:'',person:'',from:today(),to:today()};renderHistory(content);};
+        await load({...filters});
     }
     function showReceived(){
         resetOwner();
@@ -227,38 +270,43 @@
         content.innerHTML = `<form class="queue-filters"><label>Issue date (IST)<input type="date" name="day" required max="${today()}"></label>
             ${outletControl()}<label>Cuisine<select name="cuisine"><option value="">All cuisines</option>${options(cuisinesData, row => row.name, row => row.name)}</select></label>
             <button type="submit" class="btn btn-primary">View report</button>
-            <button type="button" class="btn btn-outline" data-export-issues disabled>Export PDF</button></form><div data-cuisine-issues aria-live="polite"></div>`;
+            <button type="button" class="btn btn-outline" data-export-issues disabled>Export PDF</button></form>${reportRefreshControls}<div data-cuisine-issues aria-live="polite"></div>`;
         const form = content.querySelector('form');
         const target = content.querySelector('[data-cuisine-issues]');
         const exportButton = form.querySelector('[data-export-issues]');
         for (const [name, value] of Object.entries(filters)) if (form.elements[name]) form.elements[name].value = value;
-        let generation = 0;
+        let generation = 0, hasResults = false;
+        const refresh = bindReportRefresh(content, () => { if (form.reportValidity()) load(); });
         async function load() {
             const token = ++generation;
+            const isCurrent = () => token===generation && target.isConnected && currentView==='operations:cuisine-issues';
             const selected = new URLSearchParams(new FormData(form));
             Object.assign(filters, Object.fromEntries(selected));
-            exportButton.disabled = true;
-            target.textContent = 'Loading issued items…';
+            refresh.setBusy(true);
+            target.setAttribute('aria-busy','true');
+            if (!hasResults) target.textContent = 'Loading issued items…';
             try {
                 const { day, rows } = await apiRequest('stock/cuisine-issues?' + selected);
-                if (token !== generation || !content.isConnected) return;
-                if (!rows.length) {
-                    target.textContent = `No items were issued for these filters on ${day} (IST).`;
-                    return;
-                }
-                target.innerHTML = cuisineIssueReport(day, rows, selected.get('outlet'));
-                exportButton.disabled = false;
-                exportButton.onclick = () => printCuisineIssues(day, target.innerHTML);
+                if (!isCurrent()) return;
+                const report = rows.length ? cuisineIssueReport(day, rows, selected.get('outlet')) : '';
+                if (report) target.innerHTML = report;
+                else target.textContent = `No items were issued for these filters on ${day} (IST).`;
+                exportButton.disabled = !report;
+                exportButton.onclick = report ? () => printCuisineIssues(day, report) : null;
+                hasResults = true;
+                refresh.setLoadedAt(new Date().toISOString());
             } catch (error) {
-                if (token === generation) target.textContent = error.message;
+                if (!isCurrent()) return;
+                if (!hasResults) target.textContent = '';
+                refresh.showError(error.message);
+            } finally {
+                if (isCurrent()) {
+                    target.setAttribute('aria-busy','false');
+                    refresh.setBusy(false);
+                }
             }
         }
         form.onsubmit = event => { event.preventDefault(); load(); };
-        form.onchange = () => {
-            generation++;
-            exportButton.disabled = true;
-            target.textContent = 'Select View report to apply these filters.';
-        };
         load();
     }
     window.DeliveryQueues={showReceived,render:renderDeliveries,refresh:()=>refreshDeliveries?.(),find:id=>rows.get(id),async accept(dispatchId,act){
@@ -267,6 +315,6 @@
         if(!await window.showConfirmModal(`Accept the remaining ${remaining.length} item(s) in this delivery as received in full? Items already confirmed or reported with issues stay unchanged.`,'Accept remaining items'))return;
         return act('operations/deliveries/accept-all',{dispatchId,ids:remaining.map(d=>d.id)},showReceived);
     }};
-    window.StockHistoryQueues={render:renderHistory,refresh:()=>refreshHistory?.()};
+    window.StockHistoryQueues={render:renderHistory};
     window.DailyCuisineIssues={render:renderCuisineIssues};
 })();

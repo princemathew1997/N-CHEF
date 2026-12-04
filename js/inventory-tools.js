@@ -5,11 +5,11 @@
         const get = name => parts.find(p => p.type === name).value;
         return `${get('year')}-${get('month')}-${get('day')}`;
     }
-    function timestamp(value) {
+    function timestamp(value, timeStyle = 'short') {
         if (!value) return '-';
         const date = new Date(value);
         if (Number.isNaN(date.getTime())) return String(value);
-        return new Intl.DateTimeFormat('en-GB', { timeZone:zone, dateStyle:'medium', timeStyle:'short', hour12:true }).format(date) + ' IST';
+        return new Intl.DateTimeFormat('en-GB', { timeZone:zone, dateStyle:'medium', timeStyle, hour12:true }).format(date) + ' IST';
     }
     function bounds(from, to) {
         const start = Date.parse(from + 'T00:00:00+05:30');

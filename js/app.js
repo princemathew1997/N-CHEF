@@ -617,6 +617,7 @@ window.switchToView = function(viewName, subDivision = null) {
 
     const previousView = currentView;
     currentView = viewName;
+    resumeSyncAfterReport(previousView);
     localStorage.setItem('nchef_active_view', viewName);
 
     // Sync mobile active page indicator and auto-close mobile navigation drawer

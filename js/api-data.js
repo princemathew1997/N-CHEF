@@ -114,24 +114,52 @@ async function saveData() {
 }
 const refreshIntervalMs = 10000;
 const idleTimeoutMs = 5 * 60 * 1000;
+const readOnlyReportViews = new Set(['inventory:prices', 'inventory:history', 'operations:cuisine-issues']);
+const reportRefreshControls = `<div class="queue-filters">
+    <button type="button" class="btn btn-outline" data-refresh-report>Refresh report</button>
+    <span data-report-loaded role="status"></span>
+    <span data-report-error role="alert"></span>
+</div>`;
+
+function bindReportRefresh(content, refresh) {
+    const button = content.querySelector('[data-refresh-report]');
+    const loaded = content.querySelector('[data-report-loaded]');
+    const error = content.querySelector('[data-report-error]');
+    button.onclick = refresh;
+    return {
+        setBusy(busy) {
+            button.disabled = busy;
+            if (busy) error.textContent = '';
+        },
+        setLoadedAt(time) {
+            error.textContent = '';
+            loaded.textContent = 'Loaded at ' + InventoryTools.timestamp(time, 'medium');
+        },
+        showError(message) {
+            const context = loaded.textContent ? 'Showing the last successful results. ' : '';
+            error.textContent = context + message + ' Select Refresh report to try again.';
+        }
+    };
+}
+
 let lastActivityAt = Date.now();
 let nextRefreshAt = 0;
 let refreshPending = false;
 async function refreshDatabase() {
     const now = Date.now();
-    if (!currentUser || !committedState || databaseWritePending || document.hidden || refreshPending ||
+    if (!currentUser || !committedState || databaseWritePending || document.hidden || refreshPending || readOnlyReportViews.has(currentView) ||
         now - lastActivityAt >= idleTimeoutMs || now < nextRefreshAt) return;
     refreshPending = true;
     nextRefreshAt = now + refreshIntervalMs;
     const session = tabSession;
     try {
         const revision = await apiRequest('revision');
-        if (session !== tabSession || !currentUser || !committedState || databaseWritePending || document.hidden ||
+        if (session !== tabSession || !currentUser || !committedState || databaseWritePending || document.hidden || readOnlyReportViews.has(currentView) ||
             Date.now() - lastActivityAt >= idleTimeoutMs ||
             revision.revision <= committedState.revision) return;
         const cachedState = deferredWorkspaceState?.revision === revision.revision ? deferredWorkspaceState : null;
         const state = cachedState || await apiRequest('state');
-        if (session !== tabSession || !currentUser || !committedState || databaseWritePending ||
+        if (session !== tabSession || !currentUser || !committedState || databaseWritePending || readOnlyReportViews.has(currentView) ||
             state.revision <= committedState.revision) return;
         if(pendingChanges().length) {
             if (cachedState) return;
@@ -150,6 +178,10 @@ async function refreshDatabase() {
         nextRefreshAt = Math.max(nextRefreshAt, Date.now() + 30000);
     }
     finally { refreshPending=false; }
+}
+
+function resumeSyncAfterReport(previousView) {
+    if (readOnlyReportViews.has(previousView) && !readOnlyReportViews.has(currentView)) refreshOnReturn();
 }
 
 function recordPageActivity() {

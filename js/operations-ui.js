@@ -379,6 +379,6 @@
             const link=e.target.closest('[data-operations],[data-view]');if(link){e.preventDefault();window.switchToView(link.dataset.operations?'operations:'+link.dataset.operations:link.dataset.view);return;}
             const b=e.target.closest('#viewOperations [data-action]');if(!b)return;e.preventDefault();b.disabled=true;try{await handle(b.dataset.action,b.dataset.id);}catch(error){window.showUiModal({title:'Action unavailable',message:error.message,type:'warning'});}finally{b.disabled=false;}
         });
-        const old=window.onLiveSyncReceived;window.onLiveSyncReceived=()=>{old?.();if(typeof updateRequestsBadge==='function')updateRequestsBadge();if(currentView==='operations:deliveries' && !document.activeElement?.closest('.queue-filters') && !document.querySelector('.operations-dialog'))window.DeliveryQueues.refresh();if(currentView.startsWith('operations:') && !panel.querySelector('form') && !document.querySelector('.operations-dialog'))render();};
+        const old=window.onLiveSyncReceived;window.onLiveSyncReceived=()=>{old?.();if(typeof updateRequestsBadge==='function')updateRequestsBadge();if(currentView==='operations:cuisine-issues')return;if(currentView==='operations:deliveries' && !document.activeElement?.closest('.queue-filters') && !document.querySelector('.operations-dialog'))window.DeliveryQueues.refresh();if(currentView.startsWith('operations:') && !panel.querySelector('form') && !document.querySelector('.operations-dialog'))render();};
     });
 })();
