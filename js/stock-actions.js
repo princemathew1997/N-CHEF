@@ -865,9 +865,7 @@
                 window.CurrentStockPrices.refresh();
                 return;
             }
-            if (currentView === 'inventory:history' && !document.activeElement?.closest('.queue-filters')) {
-                window.StockHistoryQueues.refresh();
-            }
+            if (currentView === 'inventory:prices' || currentView === 'inventory:history') return;
             if (currentView === 'inventory:receipt') window.renderBulkReceiptApprovalAndHistory?.(panel.querySelector('#bulkReceiptApprovalAndHistoryContainer'));
             if (currentView.startsWith('inventory:') && !panel.querySelector('form') && !panel.contains(document.activeElement)) {
                 render();

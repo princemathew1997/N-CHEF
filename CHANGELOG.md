@@ -4,6 +4,11 @@ Use semantic versions: PATCH for fixes, MINOR for compatible features, MAJOR for
 breaking changes. A Git tag identifies a shipped source revision; the GitHub
 Release's deployment records identify the actual Cloudflare rollback targets.
 
+## 2.14.2 - 2026-12-04
+
+- Pause automatic database checks on Price History, Stock History, and Daily Cuisine Issues. Resume checks when users return to a work screen.
+- Show the last successful load time in IST and add a Refresh report button. Keep the displayed results and timestamp if refreshing fails.
+
 ## 2.14.1 - 2026-12-04
 
 - Reduce database reads when loading the Price History overview and receipt details.
