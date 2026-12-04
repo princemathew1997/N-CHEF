@@ -52,20 +52,40 @@ export async function priceHistory(db, actor, query, detail = false) {
     itemClauses.push(`i.${col}=?`); itemValues.push(query.get(key));
   }
   const catalog = `SELECT i.id,i.name,i.category,i.unit FROM items i ${itemClauses.length?'WHERE '+itemClauses.join(' AND '):''}`;
-  const cte = `WITH catalog AS (${catalog}), receipts AS (
-    SELECT h.*,row_number() OVER (PARTITION BY h.item_id ORDER BY h.created_at DESC,h.id DESC) rank
-    FROM outlet_stock_history h JOIN catalog i ON i.id=h.item_id WHERE ${clauses.join(' AND ')}
-  ) `;
-  const params = [...itemValues,...values];
-  const run = (sql, extra=[]) => db.prepare(cte+sql).bind(...params,...extra).all();
-  const summary = await run(`SELECT i.*,count(r.id) receiptCount,
-    max(CASE WHEN rank=1 THEN unit_cost_minor END) latestPriceMinor,
-    max(CASE WHEN rank=1 THEN created_at END) latestAt,
-    max(CASE WHEN rank=2 THEN unit_cost_minor END) previousPriceMinor,
-    min(unit_cost_minor) minPriceMinor,max(unit_cost_minor) maxPriceMinor,
-    CAST(round(sum(delta*unit_cost_minor)/sum(delta)) AS INTEGER) averagePriceMinor
-    FROM catalog i LEFT JOIN receipts r ON r.item_id=i.id GROUP BY i.id ORDER BY i.name,i.id`);
-  const items = summary.results.map(row=>({...row,changePercent:row.previousPriceMinor>0 ? (row.latestPriceMinor-row.previousPriceMinor)/row.previousPriceMinor*100 : null}));
+  const receiptFilter = clauses.join(' AND ');
+  const summaryFilters = [...clauses];
+  const summaryValues = [...values];
+  if (query.get('item')) {
+    summaryFilters.push('h.item_id=?');
+    summaryValues.push(query.get('item'));
+  }
+  if (query.get('category')) {
+    summaryFilters.push('h.item_id IN (SELECT id FROM items WHERE category=?)');
+    summaryValues.push(query.get('category'));
+  }
+  // Aggregate matching receipts once, then merge by item ID without rescanning receipts for every catalog row.
+  const [catalogResult, summary] = await db.batch([
+    db.prepare(catalog+' ORDER BY i.name,i.id').bind(...itemValues),
+    db.prepare(`WITH receipts AS (
+      SELECT h.item_id,h.unit_cost_minor,h.created_at,h.delta,
+        row_number() OVER (PARTITION BY h.item_id ORDER BY h.created_at DESC,h.id DESC) rank
+      FROM outlet_stock_history h WHERE ${summaryFilters.join(' AND ')}
+    )
+    SELECT item_id,count(*) receiptCount,
+      max(CASE WHEN rank=1 THEN unit_cost_minor END) latestPriceMinor,
+      max(CASE WHEN rank=1 THEN created_at END) latestAt,
+      max(CASE WHEN rank=2 THEN unit_cost_minor END) previousPriceMinor,
+      min(unit_cost_minor) minPriceMinor,max(unit_cost_minor) maxPriceMinor,
+      CAST(round(sum(delta*unit_cost_minor)/sum(delta)) AS INTEGER) averagePriceMinor
+    FROM receipts GROUP BY item_id`).bind(...summaryValues)
+  ]);
+  const byItem = new Map(summary.results.map(({item_id, ...prices}) => [item_id, prices]));
+  const noReceipts = {receiptCount:0,latestPriceMinor:null,latestAt:null,previousPriceMinor:null,minPriceMinor:null,maxPriceMinor:null,averagePriceMinor:null};
+  const items = catalogResult.results.map(item => {
+    const prices = byItem.get(item.id) || noReceipts;
+    const changePercent = prices.previousPriceMinor > 0 ? (prices.latestPriceMinor-prices.previousPriceMinor)/prices.previousPriceMinor*100 : null;
+    return {...item,...prices,changePercent};
+  });
   if (!detail) return {items,from:dates.from,to:dates.to};
   if (!query.get('item')) fail('Choose an item.');
   if (!items.length) fail('Item not found.',404);
@@ -76,12 +96,14 @@ export async function priceHistory(db, actor, query, detail = false) {
     try { cursor=JSON.parse(atob(query.get('cursor'))); if(!Array.isArray(cursor) || cursor.length!==2 || cursor.some(v=>typeof v!=='string' || v.length>100)) throw Error(); }
     catch { fail('Invalid price history cursor.'); }
   }
-  const [daily, receipts] = await Promise.all([
-    run(`SELECT date(created_at,'+5 hours','+30 minutes') day,outlet_id outletId,vendor,
+  const detailFilter = `FROM outlet_stock_history h WHERE ${receiptFilter} AND h.item_id=?`;
+  const detailValues = [...values,items[0].id];
+  const [daily, receipts] = await db.batch([
+    db.prepare(`SELECT date(created_at,'+5 hours','+30 minutes') day,outlet_id outletId,vendor,
       CAST(round(sum(delta*unit_cost_minor)/sum(delta)) AS INTEGER) priceMinor,sum(delta) quantity
-      FROM receipts GROUP BY day,outlet_id,vendor ORDER BY day,outlet_id,vendor`),
-    run(`SELECT id,created_at,outlet_id,vendor,delta,unit_cost_minor,total_cost_minor,unit FROM receipts
-      ${cursor?'WHERE (created_at,id)<(?,?)':''} ORDER BY created_at DESC,id DESC LIMIT ?`,[...(cursor || []),limit+1])
+      ${detailFilter} GROUP BY day,outlet_id,vendor ORDER BY day,outlet_id,vendor`).bind(...detailValues),
+    db.prepare(`SELECT id,created_at,outlet_id,vendor,delta,unit_cost_minor,total_cost_minor,unit ${detailFilter}
+      ${cursor?'AND (created_at,id)<(?,?)':''} ORDER BY created_at DESC,id DESC LIMIT ?`).bind(...detailValues,...(cursor || []),limit+1)
   ]);
   const rows=receipts.results.slice(0,limit), last=rows.at(-1);
   return {item:items[0],daily:daily.results,rows,nextCursor:receipts.results.length>limit?btoa(JSON.stringify([last.created_at,last.id])):null,from:dates.from,to:dates.to};
