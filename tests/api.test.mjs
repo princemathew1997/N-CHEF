@@ -402,6 +402,52 @@ test('bulk legacy CSV validates the whole sheet and imports atomically with safe
     assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE action='legacy_import'").first()).n,1);
 });
 
+test('bulk receipts allow repeat deliveries on different dates and block duplicate sheets across approval', async () => {
+    const { bulkReceiptHeaders } = await import('../shared/bulk-receipt.mjs');
+    const { encodeCSV } = await import('../shared/legacy-import.mjs');
+    const { dayIST } = await import('../worker/operations.mjs');
+    const { digest } = await import('../worker/auth.mjs');
+    const { category, unit, vendor } = (await request('state')).data.items.find(item => item.id === 'item_01');
+    const item = { id: 'bulk_date_test', name: 'Bulk Date Test', category, unit, vendor };
+    const created = await save([{ entity: 'items', key: item.id, value: item }]);
+    assert.equal(created.status, 200, JSON.stringify(created.data));
+    const sheet = (date, notes = '') => encodeCSV([bulkReceiptHeaders, ['brigade', date, item.id, item.unit, 4, 12.5, notes]]);
+    const today = dayIST();
+    const yesterday = dayIST(Date.now() - 86400000);
+    const call = (path, input, cookie) => request('stock/bulk-receipt' + path, 'POST', input, cookie);
+    const command = async (path, input, cookie) => call(path, { vendorBillType: 'credit', ...input, revision: (await request('state')).data.revision, operationId: crypto.randomUUID() }, cookie);
+
+    const firstInput = { vendorBillType: 'credit', csv: sheet(yesterday), revision: created.data.revision, operationId: crypto.randomUUID() };
+    const first = await call('', firstInput);
+    assert.equal(first.status, 200, JSON.stringify(first.data));
+    assert.equal((await call('', firstInput)).data.revision, first.data.revision);
+    assert.equal((await call('/validate', { csv: sheet(yesterday) })).status, 422);
+
+    const legacyFingerprint = await digest(JSON.stringify([['brigade', item.id, 4, 1250]]));
+    await db.prepare("UPDATE audit_events SET entity_id=? WHERE action='bulk_receipt' AND json_extract(details_json, '$.operationId')=?").bind(legacyFingerprint, firstInput.operationId).run();
+    assert.equal((await call('/validate', { csv: sheet(yesterday) })).status, 422);
+    assert.equal((await call('/validate', { csv: sheet(today) })).status, 200);
+
+    const pending = await command('/request', { csv: sheet('') }, purchaserCookie);
+    assert.equal(pending.status, 200, JSON.stringify(pending.data));
+    const sameDay = sheet(today.split('-').reverse().join('/'), 'Different notes');
+    const pagedDuplicate = await mf.dispatchFetch(origin + '/api/stock/bulk-receipt/validate', {
+        method: 'POST', headers: { ...authHeaders(adminCookie), Origin: origin, 'Content-Type': 'application/json', 'X-NCHEF-Workspace': 'paged', 'X-NCHEF-Client-Release': testReleaseCommit },
+        body: JSON.stringify({ csv: sameDay })
+    });
+    assert.equal(pagedDuplicate.status, 422);
+    assert.match((await pagedDuplicate.json()).error, /awaiting Admin approval/);
+
+    const state = (await request('state')).data;
+    const pendingRecord = state.operationRecords.find(record => record.batchId === pending.data.batchSummary.batchId);
+    await db.prepare("UPDATE operation_records SET payload_json=json_set(payload_json, '$.fingerprint', ?) WHERE id=?").bind(legacyFingerprint, pendingRecord.id).run();
+    assert.match((await call('/validate', { csv: sameDay })).data.error, /awaiting Admin approval/);
+    const approved = await command('/resolve', { requestId: pendingRecord.id, approve: true });
+    assert.equal(approved.status, 200, JSON.stringify(approved.data));
+    assert.equal((await command('', { csv: sameDay })).status, 422);
+    assert.equal((await db.prepare('SELECT quantity FROM outlet_stock WHERE item_id=? AND outlet_id=?').bind(item.id, 'brigade').first()).quantity, 8);
+});
+
 test('release health rejects a database missing the operations schema',async()=>{
     await db.prepare('ALTER TABLE operation_records RENAME TO operation_records_unavailable').run();
     try {assert.equal((await request('health','GET',undefined,'')).status,500);}
