@@ -1,6 +1,7 @@
 import { requireVendorBillType, canPurchase, operationCommand, notify, putRecord, dayIST, editCuisineRequest, recallConsolidatedRequest, reviewChefRequests } from './operations.mjs';
 import { validateLegacyCSV } from '../shared/legacy-import.mjs';
 import { bulkReceiptReviewRows, validateBulkReceiptCSV } from '../shared/bulk-receipt.mjs';
+import { alreadyReceivedBulkSheet, bulkReceiptIdentity, bulkReceiptSubmissionDay, findPendingBulkSheet, hasReceivedBulkSheet } from './bulk-receipts.mjs';
 import { stockCommand } from './stock.mjs';
 import { releaseInfo, requireCurrentClient } from './release.mjs';
 import { raiseVendorOrders, planVendorReceipt, planPurchaseOrderCancellation } from './purchase-orders.mjs';
@@ -223,17 +224,16 @@ export default {
           }
 
           // Approved: validate rows again to ensure no concurrency conflict
-          const validation = validateBulkReceiptCSV(reqRecord.csv, state, { ...actor, id: reqRecord.requestedBy, name: reqRecord.supervisorName, role: 'purchaser' });
+          const validation = validateBulkReceiptCSV(reqRecord.csv, state, { ...actor, id: reqRecord.requestedBy, name: reqRecord.supervisorName, role: 'purchaser' }, bulkReceiptSubmissionDay(reqRecord));
           if (validation.errors.length) return send({ error: `Validation error upon approval: ${validation.errors[0].message}`, errors: validation.errors }, 422);
 
-          // Prevent approving duplicate / already received batches
-          const priorApproved = await env.DB.prepare("SELECT id FROM audit_events WHERE action='bulk_receipt' AND entity_id=?").bind(reqRecord.fingerprint).first();
-          if (priorApproved) return send({ error: 'This bulk stock batch has already been approved and received into stock.', errors: [{ row: 1, column: 'File', message: 'These exact stock items have already been received. Check Stock History.' }] }, 422);
+          const identity = await bulkReceiptIdentity(validation.rows);
+          if (await hasReceivedBulkSheet(env.DB, identity)) return send(alreadyReceivedBulkSheet, 422);
 
           const vendorBillType = reqRecord.vendorBillType ?? input.vendorBillType;
           requireVendorBillType(vendorBillType);
           const batchId = reqRecord.batchId;
-          const stock = { outletStock: clone(state.outletStock), legacyStock: clone(state.legacyStock), movements: [], importSummary: { fingerprint: reqRecord.fingerprint, rows: validation.rows.length, action: 'bulk_receipt', batchId, receivedBy: reqRecord.supervisorName, receivedById: reqRecord.requestedBy, approvedBy: actor.name, receivedAt: nowIso } };
+          const stock = { outletStock: clone(state.outletStock), legacyStock: clone(state.legacyStock), movements: [], importSummary: { fingerprint: identity.fingerprint, rows: validation.rows.length, action: 'bulk_receipt', batchId, receivedBy: reqRecord.supervisorName, receivedById: reqRecord.requestedBy, approvedBy: actor.name, receivedAt: nowIso } };
           for (const row of validation.rows) {
             let balance = stock.outletStock.find(b => b.item_id === row.itemId && b.outlet_id === row.outletId);
             if (!balance) { balance = { item_id: row.itemId, outlet_id: row.outletId, quantity: 0, unit_cost_minor: null }; stock.outletStock.push(balance); }
@@ -246,7 +246,7 @@ export default {
             stock.movements.push({ item_id: row.itemId, outlet_id: row.outletId, delta: row.quantity, quantity: balance.quantity, kind: 'receipt', reason: noteText, cuisine: '', vendor: rowVendor, vendor_bill_type: vendorBillType, item_name: row.itemName, unit: row.unit, unit_cost_minor: row.unitCostMinor, total_cost_minor: row.unitCostMinor === null ? null : Math.round(row.quantity * row.unitCostMinor) });
           }
 
-          putRecord(next, 'notification', { ...reqRecord, vendorBillType, status: 'Approved', resolvedAt: nowIso, resolvedBy: actor.id, resolvedByName: actor.name });
+          putRecord(next, 'notification', { ...reqRecord, fingerprint: identity.fingerprint, vendorBillType, status: 'Approved', resolvedAt: nowIso, resolvedBy: actor.id, resolvedByName: actor.name });
           putRecord(next, 'notification', { id: crypto.randomUUID(), userId: reqRecord.requestedBy, outletId: reqRecord.outletId, message: `Bulk stock receipt batch ${batchId} was approved by Admin. Stock added to inventory.`, sourceId: reqRecord.id, read: false, createdAt: nowIso });
           const savedState = await persistChanges(env.DB, state, next, [], actor, input.operationId, stock);
           return send({ ...savedState, batchSummary: { batchId, rowsCount: validation.rows.length, receivedBy: reqRecord.supervisorName, receivedAt: nowIso } });
@@ -259,19 +259,15 @@ export default {
           if (!returned || actor.role !== 'purchaser' || returned.requestedBy !== actor.id) fail('Bulk receipt request access denied.', 403);
           if (returned.status !== 'Recheck Requested') fail('This batch is no longer awaiting recheck.', 409);
         }
-        const validation=validateBulkReceiptCSV(input.csv,state,actor);
-        if(validation.errors.length)return send({error:`Found ${validation.errors.length} errors. No stock has been received.`,errors:validation.errors,unrecognizedItems:validation.unrecognizedItems,dateAuditFlags:validation.dateAuditFlags},422);
-        const fingerprint=await digest(JSON.stringify(validation.rows.map(r=>[r.outletId,r.itemId,r.quantity,r.unitCostMinor]).sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)))));
-        const previous=await env.DB.prepare("SELECT id FROM audit_events WHERE action='bulk_receipt' AND entity_id=?").bind(fingerprint).first();
-        if(previous)return send({error:'This stock sheet has already been received. No duplicate stock has been added.',errors:[{row:1,column:'File',message:'These item, outlet, quantity and price entries were already received. Check Stock History before submitting again.'}],unrecognizedItems:[]},422);
-        
-        // Also check if there is an active pending bulk receipt request with this exact fingerprint
-        // Query database directly to ensure paged API mode / partial state reads cannot bypass pending duplicate protection
-        const pendingDb = await env.DB.prepare("SELECT id, payload_json FROM operation_records WHERE kind='notification' AND json_extract(payload_json,'$.eventType')='bulk_receipt_request' AND json_extract(payload_json,'$.status')='Pending' AND json_extract(payload_json,'$.fingerprint')=?").bind(fingerprint).first();
-        if (pendingDb) {
-          const parsed = JSON.parse(pendingDb.payload_json);
-          return send({ error: 'This stock sheet is already awaiting Admin approval.', errors: [{ row: 1, column: 'File', message: `This bulk sheet has already been submitted for Admin approval (Batch ID: ${parsed.batchId || ''}).` }], unrecognizedItems: [] }, 422);
-        }
+        const nowIso = new Date().toISOString();
+        const validation = validateBulkReceiptCSV(input.csv, state, actor, dayIST(nowIso));
+        if (validation.errors.length) return send({ error: `Found ${validation.errors.length} errors. No stock has been received.`, errors: validation.errors, unrecognizedItems: validation.unrecognizedItems, dateAuditFlags: validation.dateAuditFlags }, 422);
+        const identity = await bulkReceiptIdentity(validation.rows);
+        const { fingerprint } = identity;
+        if (await hasReceivedBulkSheet(env.DB, identity)) return send(alreadyReceivedBulkSheet, 422);
+
+        const pendingRequest = await findPendingBulkSheet(env.DB, state, actor, identity);
+        if (pendingRequest) return send({ error: 'This stock sheet is already awaiting Admin approval.', errors: [{ row: 1, column: 'File', message: `This bulk sheet has already been submitted for Admin approval (Batch ID: ${pendingRequest.batchId || ''}).` }], unrecognizedItems: [] }, 422);
 
         if(path.endsWith('/validate'))return send({...validation,revision:state.revision});
         requireVendorBillType(input.vendorBillType);
@@ -281,7 +277,6 @@ export default {
         if (path === '/api/stock/bulk-receipt/request') {
           // Supervisor sending to admin for approval
           const next = clone(state);
-          const nowIso = new Date().toISOString();
           const outletNames = [...new Set(validation.rows.map(r => r.outletName))].join(', ');
           const totalCostMinor = validation.rows.reduce((sum, r) => sum + (r.unitCostMinor ? r.quantity * r.unitCostMinor : 0), 0);
           const reqId = returned?.id || crypto.randomUUID();

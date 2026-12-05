@@ -21,7 +21,7 @@ export function bulkReceiptReviewRows(rows) {
   }));
 }
 
-export function validateBulkReceiptCSV(csv, state, actor) {
+export function validateBulkReceiptCSV(csv, state, actor, defaultDate) {
   const errors = [];
   const rows = [];
   const unrecognizedItems = [];
@@ -86,9 +86,8 @@ export function validateBulkReceiptCSV(csv, state, actor) {
       }
     }
 
-    if (!normalizedDate) {
-      normalizedDate = todayIST;
-    }
+    const receiptDate = normalizedDate || defaultDate || todayIST;
+    normalizedDate ||= todayIST;
 
     // Security & Malpractice validation for Dates
     let isDateSuspicious = false;
@@ -114,7 +113,7 @@ export function validateBulkReceiptCSV(csv, state, actor) {
       });
     }
 
-    dateText = normalizedDate;
+    dateText = receiptDate;
 
     // Outlet validation
     const outlets = (state.outlets || []).filter(o => key(o.id) === key(outletText) || key(o.name) === key(outletText));
