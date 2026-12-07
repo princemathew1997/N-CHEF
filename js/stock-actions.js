@@ -317,28 +317,38 @@
         const target=content.querySelector('#orderDistributionLines');
         if(!distributionOrder){target.innerHTML='<p>No approved consolidated orders have outstanding cuisine quantities.</p>';return;}
         const rows=InventoryTools.consolidatedDistributionRows(committedState,distributionOrder),allocations=InventoryTools.defaultDistributionAllocations(rows);
-        target.innerHTML=`<form id="orderDistributionForm"><p>Allocate stock against the remaining approved cuisine quantities. A comment is required whenever you issue a different quantity. Unissued quantities remain outstanding.</p>${table(['Item / unit','Cuisine','Approved remaining','Available stock','Issue now','Comment for change'],rows.map((r,index)=>{
+        const linesByItem=new Map();
+        rows.forEach(r=>linesByItem.set(r.itemId,(linesByItem.get(r.itemId) ?? 0)+1));
+        target.innerHTML=`<form id="orderDistributionForm"><p>Allocate stock against the remaining approved cuisine quantities. A comment is required whenever you issue a different quantity. Unissued quantities remain outstanding.</p>${table(['Item / unit','Cuisine','Approved remaining','Outlet stock','Issue now','Comment for change'],rows.map((r,index)=>{
             const item=masterItemsData.find(i=>i.id===r.itemId),allocated=allocations[index];
-            const remainingFormatted = formatQty(r.remaining);
-            const availableFormatted = formatQty(r.available);
-            const allocatedFormatted = formatQty(allocated);
-            return [esc(item?.name || r.itemName)+' ('+esc(item?.unit || r.unit)+')',esc(r.cuisine),esc(remainingFormatted),esc(availableFormatted),`<input aria-label="Issue ${esc(item?.name || r.itemName)} to ${esc(r.cuisine)}" name="quantity_${index}" type="number" min="0" step="any" value="${allocatedFormatted}" required>`,`<input aria-label="Comment ${esc(item?.name || r.itemName)} ${esc(r.cuisine)}" name="comment_${index}" maxlength="500" placeholder="Required if quantity changes">`];
+            const lineCount=linesByItem.get(r.itemId);
+            const stock=esc(formatQty(r.available))+(lineCount>1?`<br><small>Shared across ${lineCount} lines</small>`:'');
+            return [esc(item?.name || r.itemName)+' ('+esc(item?.unit || r.unit)+')',esc(r.cuisine),esc(formatQty(r.remaining)),stock,`<input aria-label="Issue ${esc(item?.name || r.itemName)} to ${esc(r.cuisine)}" name="quantity_${index}" type="number" min="0" step="any" value="${allocated}" required>`,`<input aria-label="Comment ${esc(item?.name || r.itemName)} ${esc(r.cuisine)}" name="comment_${index}" maxlength="500" placeholder="Required if quantity changes">`];
         }))}<p id="distributionAvailabilityMessage" role="status"></p><button class="btn btn-primary">Distribute order</button></form>`;
         const form=target.querySelector('form');
+        const availabilityMessage=form.querySelector('#distributionAvailabilityMessage');
         const validate=()=>{
-            const totals=new Map();rows.forEach((r,index)=>totals.set(r.itemId,(totals.get(r.itemId) || 0)+Number(form.elements['quantity_'+index].value || 0)));
+            const totals=new Map();
             rows.forEach((r,index)=>{
-                const quantity=form.elements['quantity_'+index],note=form.elements['comment_'+index],changed=Math.abs(Number(quantity.value)-r.remaining)>1e-8;
+                const entered=Number(form.elements['quantity_'+index].value);
+                if(entered>0)totals.set(r.itemId,(totals.get(r.itemId) ?? 0)+entered);
+            });
+            const shortages=new Map();
+            rows.forEach((r,index)=>{
+                const quantity=form.elements['quantity_'+index],note=form.elements['comment_'+index];
+                const entered=Number(quantity.value),changed=Math.abs(entered-r.remaining)>1e-8;
                 note.required=changed;note.setCustomValidity(changed && !note.value.trim()?'Explain the changed issue quantity.':'');
-                // Match the server's tolerance when subtraction leaves a floating-point residue.
-                let quantityError='';
-                if(Number(quantity.value)>r.remaining+1e-8){
-                    quantityError='Issue quantity exceeds the remaining approved quantity.';
-                }else if(totals.get(r.itemId)>r.available+1e-8){
-                    quantityError='Total allocation exceeds available outlet stock.';
+                const total=totals.get(r.itemId);
+                if(total!==undefined && total-r.available>1e-8 && !shortages.has(r.itemId)){
+                    const item=masterItemsData.find(i=>i.id===r.itemId);
+                    const unit=item?.unit || r.unit;
+                    const format=value=>value.toLocaleString('en-IN',{maximumFractionDigits:9})+(unit?' '+unit:'');
+                    shortages.set(r.itemId,`Total issue for ${item?.name || r.itemName || r.itemId} is ${format(total)} across the order. Outlet stock is ${format(r.available)}.`);
                 }
+                const quantityError=entered>r.remaining+1e-8?'Issue quantity exceeds the remaining approved quantity.':entered>0?shortages.get(r.itemId) || '':'';
                 quantity.setCustomValidity(quantityError);
             });
+            availabilityMessage.textContent=[...shortages.values()].join(' ');
         };
         form.oninput=validate;form.onchange=validate;validate();
         form.onsubmit=e=>{e.preventDefault();if(content.querySelector('[name=distributionOrder]').value!==distributionOrder){content.querySelector('#distributionOrder [role=combobox]').reportValidity();return;}validate();if(!form.reportValidity())return;submit(form,()=>runDatabaseAction('operations/distribution/issue',{indentId:distributionOrder,lines:rows.map((r,index)=>({requestId:r.id,quantity:Number(form.elements['quantity_'+index].value),comment:form.elements['comment_'+index].value.trim()}))}));};

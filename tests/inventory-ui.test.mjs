@@ -31,3 +31,54 @@ test('executive chef cannot open admin-only catalog through a saved route',()=>{
     assert.equal(context.window.showInventoryView('inventory:catalog'),true);
     assert.deepEqual(calls,['viewMasterOrders']);
 });
+
+test('distribution explains shared outlet stock and clears the warning at the stock limit',()=>{
+    const outlets=[{id:'kalpetta',name:'Kalpetta'}];
+    const {context,selection}=setup({id:'p',role:'purchaser',assignedLocations:['kalpetta']},outlets);
+    const order={id:'order',indentNumber:'REQ-TEST',outletId:'kalpetta',status:'Approved'};
+    const atta={id:'atta',name:'Atta',unit:'kg'};
+    const request={indentId:order.id,itemId:atta.id,status:'Approved'};
+    const input=value=>({value,setCustomValidity(message){this.validationMessage=message;}});
+    const first=input('15'),second=input('3'),note=input('Partial issue'),status={};
+    const form={
+        elements:{quantity_0:first,quantity_1:second,comment_0:input(''),comment_1:note},
+        querySelector:()=>status
+    };
+    const target={querySelector:()=>form};
+    const content={querySelector:selector=>selector==='#orderDistributionLines'?target:{}};
+    const panel={classList:{remove(){}},querySelector:selector=>selector==='#inventoryContent'?content:null};
+    Object.assign(context,{
+        OutletSelection:selection,
+        indentsData:[order],masterItemsData:[atta],createItemPicker(){},
+        committedState:{
+            indents:[order],outletStock:[{outlet_id:order.outletId,item_id:atta.id,quantity:18}],
+            requests:[{...request,id:'r1',cuisine:'Porota',qty:15},{...request,id:'r2',cuisine:'Indian',qty:4}]
+        },
+        document:{
+            addEventListener(event,callback){if(event==='DOMContentLoaded')callback();},
+            createElement:()=>panel,querySelectorAll:()=>[],
+            getElementById:()=>({parentElement:{append(){}}})
+        }
+    });
+    runInNewContext(readFileSync('js/stock-actions.js','utf8'),context);
+    context.window.showInventoryView('inventory:distribute');
+    assert.match(target.innerHTML,/18<br><small>Shared across 2 lines<\/small>/);
+    assert.equal(first.validationMessage,'');
+    assert.equal(second.validationMessage,'');
+    second.value='4';
+    form.oninput();
+    const shortage='Total issue for Atta is 19 kg across the order. Outlet stock is 18 kg.';
+    assert.equal(first.validationMessage,shortage);
+    assert.equal(second.validationMessage,shortage);
+    assert.equal(status.textContent,shortage);
+    second.value='3';
+    form.oninput();
+    assert.equal(first.validationMessage,'');
+    assert.equal(second.validationMessage,'');
+    assert.equal(status.textContent,'');
+    assert.equal(note.required,true);
+    context.committedState.outletStock[0].quantity=18.1236;
+    context.window.showInventoryView('inventory:distribute');
+    const value=target.innerHTML.match(/name="quantity_1"[^>]*value="([^"]+)"/)[1];
+    assert.ok(Math.abs(Number(value)-3.1236)<1e-8);
+});
