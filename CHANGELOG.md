@@ -4,6 +4,11 @@ Use semantic versions: PATCH for fixes, MINOR for compatible features, MAJOR for
 breaking changes. A Git tag identifies a shipped source revision; the GitHub
 Release's deployment records identify the actual Cloudflare rollback targets.
 
+## 2.14.4 - 2026-12-07
+
+- Show when cuisine distribution lines share outlet stock and report the total issue quantity and stock when an item is overallocated.
+- Preserve the precision of prefilled issue quantities so rounding cannot create an overallocation.
+
 ## 2.14.3 - 2026-12-05
 
 - Allow matching bulk stock deliveries on separate receipt dates while blocking duplicate uploads and approvals.
